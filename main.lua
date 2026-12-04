@@ -73,6 +73,17 @@ if ok_rh and ReadHistory then
     end
 end
 
+-- ReaderUI:onClose also bumps the book's access time in every collection it
+-- belongs to. In incognito, leave that untouched too.
+local ok_rc, ReadCollection = pcall(require, "readcollection")
+if ok_rc and ReadCollection then
+    local orig_updateCollectionTime = ReadCollection.updateLastBookTime
+    ReadCollection.updateLastBookTime = function(self, file)
+        if M._active then return end
+        return orig_updateCollectionTime(self, file)
+    end
+end
+
 local ok_dr, DocumentRegistry = pcall(require, "document/documentregistry")
 if ok_dr and DocumentRegistry then
     local orig_openDocument = DocumentRegistry.openDocument
@@ -140,45 +151,81 @@ UIManager:scheduleIn(0, function()
     end
 end)
 
-UIManager:scheduleIn(0, function()
-    local ok_fm, FileManager = pcall(require, "apps/filemanager/filemanager")
-    if not ok_fm or not FileManager then return end
+-- Register the long-press dialog buttons while the plugin module is loaded,
+-- before any plugin instance is created. Plugins like ink-away register their
+-- rows on the FileManager *instance*, which shadows a class-level list added
+-- later from a scheduled callback (see koreader-patches issue #4).
+local function row_func(file, is_file)
+    if not is_file then return nil end
+    return {
+        {
+            text = _("Open Incognito"),
+            callback = function()
+                M._active = true
+                M._file   = file
+                local dialog = UIManager:getTopmostVisibleWidget()
+                if dialog then UIManager:close(dialog) end
+                UIManager:scheduleIn(0.1, function()
+                    require("apps/reader/readerui"):showReader(file)
+                end)
+            end,
+        },
+    }
+end
 
-    local function row_func(file, is_file)
-        if not is_file then return nil end
-        return {
-            {
-                text = _("Open Incognito"),
-                callback = function()
-                    M._active = true
-                    M._file   = file
-                    local dialog = UIManager:getTopmostVisibleWidget()
-                    if dialog then UIManager:close(dialog) end
-                    UIManager:scheduleIn(0.1, function()
-                        require("apps/reader/readerui"):showReader(file)
-                    end)
-                end,
-            },
-        }
-    end
+local dialog_classes = {}
 
+local ok_fm, FileManager = pcall(require, "apps/filemanager/filemanager")
+if ok_fm and FileManager then
+    -- Register early: the class-level list then exists before plugins load, so
+    -- ink-away (and anything else registering on the FileManager instance)
+    -- inherits it instead of shadowing it.
     FileManager.addFileDialogButtons(FileManager, "incognito", row_func)
+    dialog_classes[#dialog_classes + 1] = FileManager
 
     local ok_fmh, FileManagerHistory = pcall(require, "apps/filemanager/filemanagerhistory")
     if ok_fmh and FileManagerHistory then
         FileManager.addFileDialogButtons(FileManagerHistory, "incognito", row_func)
+        dialog_classes[#dialog_classes + 1] = FileManagerHistory
     end
 
     local ok_fmc, FileManagerCollection = pcall(require, "apps/filemanager/filemanagercollection")
     if ok_fmc and FileManagerCollection then
         FileManager.addFileDialogButtons(FileManagerCollection, "incognito", row_func)
+        dialog_classes[#dialog_classes + 1] = FileManagerCollection
     end
 
     local ok_fms, FileManagerFileSearcher = pcall(require, "apps/filemanager/filemanagerfilesearcher")
     if ok_fms and FileManagerFileSearcher then
         FileManager.addFileDialogButtons(FileManagerFileSearcher, "incognito", row_func)
+        dialog_classes[#dialog_classes + 1] = FileManagerFileSearcher
     end
-end)
+end
+
+-- Plugins add their rows during FileManager:init, so move ours after them: the
+-- dialog keeps its familiar order (plugins first, then the patch/plugin rows).
+local function moveToEnd(t, id)
+    local by_pos = {}
+    for rid, pos in pairs(t.index or {}) do by_pos[pos] = rid end
+    local kept, moved = {}, {}
+    for i = 1, #t do
+        local entry = { id = by_pos[i], fn = t[i] }
+        if entry.id == id then
+            moved[#moved + 1] = entry
+        else
+            kept[#kept + 1] = entry
+        end
+    end
+    if #moved == 0 then return end
+    for i = #t, 1, -1 do t[i] = nil end
+    t.index = {}
+    for _, list in ipairs({ kept, moved }) do
+        for _, e in ipairs(list) do
+            t[#t + 1] = e.fn
+            if e.id then t.index[e.id] = #t end
+        end
+    end
+end
 
 local Incognito = WidgetContainer:extend{
     name        = "incognito",
@@ -186,6 +233,20 @@ local Incognito = WidgetContainer:extend{
 }
 
 function Incognito:onDispatcherRegisterActions() end
-function Incognito:init() self:onDispatcherRegisterActions() end
+function Incognito:init()
+    self:onDispatcherRegisterActions()
+    -- The first UI tick comes after FileManager:init, i.e. after every plugin
+    -- registered its dialog rows: keep ours after them.
+    UIManager:scheduleIn(0, function()
+        for _, cls in ipairs(dialog_classes) do
+            local rows = cls.file_dialog_added_buttons
+            if rows then moveToEnd(rows, "incognito") end
+        end
+        if ok_fm and FileManager.instance then
+            local rows = FileManager.instance.file_dialog_added_buttons
+            if rows then moveToEnd(rows, "incognito") end
+        end
+    end)
+end
 
 return Incognito
